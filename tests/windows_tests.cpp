@@ -86,6 +86,18 @@ void run() {
     check(supported_rotation(180) && supported_rotation(360) && supported_rotation(540) &&
           supported_rotation(900), "tray rotation presets");
     check(!supported_rotation(179) && !supported_rotation(901), "reject unsupported tray rotations");
+    check(supported_assist_strength(20) && supported_assist_strength(100), "tray centering strength range");
+    check(!supported_assist_strength(9) && !supported_assist_strength(101), "reject unsupported centering strength");
+    check(supported_assist_weight(5) && supported_assist_weight(20), "tray steering weight includes lower steps");
+    check(!supported_assist_weight(4) && !supported_assist_weight(101), "reject unsupported steering weight");
+    check(UserSettings{}.assist_weight == 40, "default steering weight stays below full force");
+    check(UserSettings{}.assist_games.empty(), "assisted centering starts with an empty game list");
+    check(normalize_game_name(L"C:\\Games\\ForzaHorizon6.EXE") == L"forzahorizon6.exe",
+          "game names ignore path and case");
+    check(assist_game_matches(L"C:\\XboxGames\\forzahorizon6.exe", {L"ForzaHorizon6"}),
+          "listed game matches with or without .exe");
+    check(!assist_game_matches(L"eurotrucks2.exe", {L"forzahorizon6.exe"}),
+          "unlisted game keeps normal steering");
     {
         WriterLock lock(test_mutex, fail_fast);
         // A mutex is recursive in its owning thread: contention must be tested

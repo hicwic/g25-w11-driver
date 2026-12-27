@@ -37,4 +37,50 @@ std::size_t custom_sample_index(std::uint64_t elapsed_us,
     if (!sample_period_us || !samples) throw std::invalid_argument("custom sample timing must be nonzero");
     return static_cast<std::size_t>((elapsed_us / sample_period_us) % samples);
 }
+
+unsigned wheel_axis_index(bool axis_ids_are_object_ids, unsigned axis_count,
+                          const unsigned* axes) {
+    if (!axes || axis_count == 0) return 0;
+    if (axis_count == 1) return 0;
+    // Windows.Gaming.Input downloads polar effects with object ids but without
+    // DIEFF_OBJECTIDS. Joystick offsets stay below 0x10000; object ids do not.
+    bool object_ids = axis_ids_are_object_ids;
+    if (!object_ids) {
+        for (unsigned index = 0; index < axis_count; ++index)
+            if (axes[index] > 0xffffu) object_ids = true;
+    }
+    for (unsigned index = 0; index < axis_count; ++index) {
+        if (object_ids) {
+            // DIDFT_GETINSTANCE: instance is bits 8..23 of the DirectInput object id.
+            if (((axes[index] >> 8) & 0xffffu) == 0) return index;
+        } else if (axes[index] == 0) {
+            return index;  // DIJOFS_X
+        }
+    }
+    return 0;
+}
+
+double wheel_axis_scale(unsigned coordinate_flags, unsigned axis_count,
+                        unsigned wheel_index, const long* directions) {
+    if (!directions || axis_count == 0) return 1.0;
+    constexpr unsigned cartesian = 0x10;  // DIEFF_CARTESIAN
+    constexpr unsigned polar = 0x20;      // DIEFF_POLAR
+    constexpr unsigned spherical = 0x40;  // DIEFF_SPHERICAL
+    if (axis_count == 1) return directions[0] < 0 ? -1.0 : 1.0;
+    const unsigned index = wheel_index < axis_count ? wheel_index : 0;
+    if (coordinate_flags & cartesian) {
+        const double x = static_cast<double>(directions[0]);
+        const double y = static_cast<double>(directions[1]);
+        const double length = std::hypot(x, y);
+        if (length <= 0.0) return 0.0;
+        return static_cast<double>(directions[index]) / length;
+    }
+    constexpr double pi = std::numbers::pi_v<double>;
+    const double angle = static_cast<double>(directions[0]) / 100.0 * pi / 180.0;
+    if (coordinate_flags & spherical)
+        return index == 0 ? std::cos(angle) : std::sin(angle);
+    if (coordinate_flags & polar)
+        return index == 0 ? std::sin(angle) : -std::cos(angle);
+    return directions[index] < 0 ? -1.0 : 1.0;
+}
 }

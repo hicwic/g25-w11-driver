@@ -2,6 +2,7 @@
 #include "device/g25_device.h"
 #include "settings/user_settings.h"
 #include "protocol/logitech_protocol.h"
+#include "tray/assist_dialog.h"
 #include "tray/virtual_g29.h"
 #include "tray/resource.h"
 
@@ -15,9 +16,14 @@ constexpr UINT tray_callback = WM_APP + 1;
 constexpr UINT timer_id = 1;
 constexpr UINT icon_id = 1;
 constexpr UINT cmd_rotation_base = 100;
+constexpr UINT cmd_strength_base = 200;
+constexpr UINT cmd_weight_base = 220;
 constexpr UINT cmd_exit = 301;
 constexpr UINT cmd_vg29_toggle = 302;
+constexpr UINT cmd_assist_games = 303;
 constexpr int rotations[]{180, 360, 540, 900};
+constexpr int strengths[]{100, 80, 60, 40, 20};
+constexpr int weights[]{100, 80, 60, 40, 20, 15, 10, 5};
 UINT taskbar_created{};
 NOTIFYICONDATAW icon{};
 UserSettings settings;
@@ -146,6 +152,23 @@ void show_menu(HWND window) {
     }
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(rotation_menu), L"Maximum rotation");
 
+    HMENU strength_menu = CreatePopupMenu();
+    for (UINT i = 0; i < std::size(strengths); ++i) {
+        const auto text = std::to_wstring(strengths[i]) + L"%";
+        AppendMenuW(strength_menu, MF_STRING | (settings.assist_strength == strengths[i] ? MF_CHECKED : 0),
+                    cmd_strength_base + i, text.c_str());
+    }
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(strength_menu), L"Centering strength");
+
+    HMENU weight_menu = CreatePopupMenu();
+    for (UINT i = 0; i < std::size(weights); ++i) {
+        const auto text = std::to_wstring(weights[i]) + L"%";
+        AppendMenuW(weight_menu, MF_STRING | (settings.assist_weight == weights[i] ? MF_CHECKED : 0),
+                    cmd_weight_base + i, text.c_str());
+    }
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(weight_menu), L"Steering weight");
+    AppendMenuW(menu, MF_STRING, cmd_assist_games, L"Assisted centering games...");
+
     if (vg29_installed) {
         // Starting G29 mode without a G25 just churns the service (worker can't
         // find the wheel, gives up after retries). Block it until one is plugged.
@@ -197,6 +220,15 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             // holder - g25ff.dll locally, or the bridge worker in G29 mode -
             // watches this registry value and applies SET_RANGE live. Do NOT
             // bounce the g25vg29 service; that drops the virtual G29 mid-game.
+        } else if (command >= cmd_strength_base && command < cmd_strength_base + std::size(strengths)) {
+            settings.assist_strength = strengths[command - cmd_strength_base];
+            (void)write_user_settings(settings);
+        } else if (command >= cmd_weight_base && command < cmd_weight_base + std::size(weights)) {
+            settings.assist_weight = weights[command - cmd_weight_base];
+            (void)write_user_settings(settings);
+        } else if (command == cmd_assist_games) {
+            show_assist_games_dialog(window);
+            settings = read_user_settings();
         } else if (command == cmd_vg29_toggle) {
             const auto st = vg29::status();
             if (st.run == vg29::RunState::running || st.run == vg29::RunState::starting)

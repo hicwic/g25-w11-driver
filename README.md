@@ -9,9 +9,16 @@ fixed that no longer installs cleanly on Windows 11. This replaces it.
 
 ## What you get
 
-- **Force feedback in games.** The wheel pushes back again.
+- **Force feedback in games.** The wheel pushes back again, including games that
+  send force feedback through Windows.Gaming.Input. Forza games are one example.
 - **Your own steering angle** - 180, 360, 540 or 900 degrees, from a small menu
-  next to the clock. You can change it at any time, even mid-race.
+  next to the clock. You can change it at any time, even mid-race. The driver
+  applies that saved angle again when a game starts force feedback, so steering
+  stays 1:1 with the chosen range.
+- **Assisted centering for selected games.** The list starts empty. Add a game
+  yourself in the tray menu. For a listed game, the wheel returns to the middle
+  when you let go, and the tray menu sets how strong that return is and how
+  heavy the wheel feels once it is turned.
 - **Nothing to set up each time.** Plug the wheel in and it is configured for you.
 - **Optional: games that refuse a G25.** Some titles and **GeForce NOW** only
   accept wheels from a fixed list. A separate component makes your G25 appear as
@@ -107,7 +114,8 @@ See [docs/validation.md](docs/validation.md) for a full before/after.
    [Releases page](https://github.com/hicwic/g25-w11-driver/releases) and run it.
    It installs for your account only and does **not** ask for administrator rights.
 2. Plug in the wheel. A small **G25 Control** icon appears next to the clock -
-   that is where you pick the steering angle.
+   that is where you pick the steering angle, centering strength, steering
+   weight, and the games that use assisted centering.
 
 **Close your games first**, so the driver file is not in use.
 
@@ -122,7 +130,8 @@ To uninstall: **Settings -> Apps -> Installed apps -> G25 Windows 11 Driver**.
 ## What gets installed
 
 - `g25tray.exe` - the icon next to the clock. Switches the wheel to its native
-  G25 mode, applies your steering range, and toggles the Virtual G29 bridge.
+  G25 mode, applies your steering range, stores the assisted-centering settings,
+  and toggles the Virtual G29 bridge.
 - `g25ff.dll` - the force feedback driver games talk to, built for both 64-bit
   and 32-bit games.
 - `g25tool.exe` - a command-line tool for diagnostics (see [CLI Usage](#cli-usage)).
@@ -297,9 +306,19 @@ powershell -ExecutionPolicy Bypass -File scripts/Register-G25FF.ps1 -Action Unin
 
 ## G25 Control Tray App
 
-Click the **G25 Control** wheel icon in the notification area to choose 180, 360,
-540 or 900 degrees. The choice is saved in the user profile and applied to the
-wheel.
+Click the **G25 Control** wheel icon in the notification area. The menu saves
+these choices in `HKCU\Software\g25-driver`:
+
+- **Maximum rotation** - 180, 360, 540 or 900 degrees. Default 900.
+- **Centering strength** - 100, 80, 60, 40 or 20 percent. Default 100. This
+  sets how strongly a listed game pulls the wheel back to the middle, and it
+  also scales the cap on the game's constant force.
+- **Steering weight** - 100, 80, 60, 40, 20, 15, 10 or 5 percent. Default 40.
+  This caps the centering force once the wheel is turned, so a large steering
+  angle stays lighter.
+- **Assisted centering games...** - the executable names that use this method.
+  The list starts empty. Use **Add...** to choose a game executable, and
+  **Remove** to take it off the list.
 
 After USB connection, the tray app switches a recognized G25 from compatibility
 mode to native mode, waits for re-enumeration, waits briefly for calibration to
@@ -307,9 +326,38 @@ settle, then applies the saved steering range. It sends stop and disables
 autocenter after applying the range so the motors are left idle. The app reacts
 to Windows device notifications and stays idle once setup is done.
 
+The G25 firmware starts at 200 degrees. The tray applies the saved range after
+the wheel appears, and `g25ff.dll` applies that same saved range again when a
+game starts force feedback. Changing centering strength or steering weight
+leaves the steering range unchanged.
+
 The DirectInput FFB DLL does not need `g25tray.exe` once the wheel is in native
 mode; games load the DLL in their own process. The tray app exists to automate
-native mode and steering range after reconnects. Max FFB gain is left to games.
+native mode and steering range after reconnects, and to edit the saved
+assisted-centering settings. Max FFB gain is left to games.
+
+## Windows.Gaming.Input and assisted centering
+
+Some games send force feedback through Windows.Gaming.Input instead of classic
+DirectInput. Forza games are one example of titles that use that path. That path
+downloads two-axis force-feedback effects, because the G25 device map marks both
+the steering axis and the combined pedals as force-feedback actuators. The G25
+has one motor, so `g25ff.dll` accepts one-axis and two-axis effects, including
+polar and spherical directions, and projects them onto the steering axis. A
+periodic effect with period 0 is accepted and stays silent until the game sets
+the real period.
+
+Assisted centering stays off until a game is added under **Assisted centering
+games...**. Add the game executable, for example `forzahorizon6.exe` for Forza
+Horizon 6. For a listed game, the driver keeps a centering spring aimed at the
+physical middle. A spring offset from the game does not hold the wheel at a
+steering angle. Centering strength scales that spring near the middle. Steering
+weight sets the spring's saturation as that percentage of the full DirectInput
+range, so the percentage matches the force limit the wheel actually receives.
+Games that are not on the list keep the force feedback the game itself sends.
+
+Close the game before replacing `g25ff.dll`. The running game keeps the old DLL
+loaded until it exits.
 
 ## Project Layout
 

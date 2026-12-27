@@ -4,6 +4,7 @@
 #include "device/g25_device.h"
 #include "device/output_session.h"
 #include "protocol/force_feedback.h"
+#include "settings/user_settings.h"
 
 #include <algorithm>
 #include <atomic>
@@ -42,7 +43,7 @@ struct Effect {
     DWORD duration{INFINITE};
     DWORD gain{DI_FFNOMINALMAX};
     DWORD start_delay{};
-    LONG direction{1};
+    double direction{1.0};
     DICONSTANTFORCE constant{};
     DIRAMPFORCE ramp{};
     DIPERIODIC periodic{};
@@ -107,14 +108,12 @@ private:
     std::vector<std::uint8_t> report_;
 };
 
-// Watches HKCU\Software\g25-driver "Rotation" while a game holds the wheel, so a
-// change to the tray's "Maximum rotation" is applied live (SET_RANGE only)
-// instead of waiting for the game to exit. One thread, blocked in
-// RegNotifyChangeKeyValue - no polling. Only used on the physical-G25 path; in
-// G29 mode the bridge worker owns the live range.
+// Watches HKCU\Software\g25-driver while a game holds the wheel, so tray changes
+// to steering range, centering strength and the assisted-game list apply live.
+// One thread, blocked in RegNotifyChangeKeyValue - no polling.
 class RangeWatcher {
 public:
-    explicit RangeWatcher(std::function<void(int)> on_change)
+    explicit RangeWatcher(std::function<void()> on_change)
         : on_change_(std::move(on_change)),
           stop_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
         if (stop_.valid()) thread_ = std::thread(&RangeWatcher::run, this);
@@ -127,17 +126,7 @@ public:
     RangeWatcher& operator=(const RangeWatcher&) = delete;
 
 private:
-    static std::optional<int> read_rotation(HKEY key) {
-        DWORD value{};
-        DWORD size = sizeof(value);
-        if (RegGetValueW(key, nullptr, L"Rotation", RRF_RT_REG_DWORD, nullptr, &value, &size) != ERROR_SUCCESS)
-            return std::nullopt;
-        const int degrees = static_cast<int>(value);
-        if (degrees == 180 || degrees == 360 || degrees == 540 || degrees == 900) return degrees;
-        return std::nullopt;
-    }
     void run() {
-        int last_applied = 0;
         while (WaitForSingleObject(stop_.get(), 0) != WAIT_OBJECT_0) {
             HKEY key{};
             if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\g25-driver", 0,
@@ -145,7 +134,6 @@ private:
                 if (WaitForSingleObject(stop_.get(), 2000) == WAIT_OBJECT_0) return;
                 continue;
             }
-            if (const auto degrees = read_rotation(key)) last_applied = *degrees;
             UniqueHandle changed(CreateEventW(nullptr, FALSE, FALSE, nullptr));
             bool reopen = false;
             while (!reopen && WaitForSingleObject(stop_.get(), 0) != WAIT_OBJECT_0) {
@@ -159,16 +147,13 @@ private:
                     RegCloseKey(key);
                     return;
                 }
-                if (const auto degrees = read_rotation(key); degrees && *degrees != last_applied) {
-                    last_applied = *degrees;
-                    on_change_(*degrees);
-                }
+                on_change_();
             }
             RegCloseKey(key);
         }
     }
 
-    std::function<void(int)> on_change_;
+    std::function<void()> on_change_;
     UniqueHandle stop_;
     std::thread thread_;
 };
@@ -184,6 +169,18 @@ struct Hardware {
     std::unique_ptr<OutputSession> output;
     std::unique_ptr<G29Output> g29;
 };
+
+std::wstring current_process_path() {
+    wchar_t path[MAX_PATH]{};
+    const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (!length || length >= MAX_PATH) return {};
+    return path;
+}
+
+LONG scale_assist(LONG value, int strength) {
+    const auto scaled = static_cast<LONG>((static_cast<long long>(value) * strength) / 100);
+    return std::max<LONG>(scaled, 1);
+}
 
 bool is_virtual_g29_path(const wchar_t* path) {
     if (!path) return false;
@@ -281,13 +278,10 @@ public:
                 last_.fill(std::nullopt);
             }
             worker_ = std::thread(&EffectDriver::worker, this);
-            if (!drive_g29) {
-                range_watcher_ = std::make_unique<RangeWatcher>([this](int degrees) {
-                    std::lock_guard lock(mutex_);
-                    pending_range_ = degrees;
-                    wake_.notify_one();
-                });
-            }
+            refresh_assist_settings();
+            range_watcher_ = std::make_unique<RangeWatcher>([this] {
+                refresh_assist_settings();
+            });
             return S_OK;
         } catch (...) {
             shutdown();
@@ -374,16 +368,26 @@ public:
         const auto kind = effect_kind(type);
         if (!kind) return DIERR_UNSUPPORTED;
         if (input->dwSize < sizeof(DIEFFECT_DX5)) return E_INVALIDARG;
-        if (input->cAxes != 1 || !input->rgdwAxes || !input->rglDirection) return DIERR_INVALIDPARAM;
-        if ((input->dwFlags & DIEFF_POLAR) || (input->dwFlags & DIEFF_SPHERICAL)) return DIERR_UNSUPPORTED;
+        // Classic DirectInput games download a one-axis effect. Windows.Gaming.Input
+        // and ffbroker, used by Forza, download two axes because the G25 OEM map
+        // marks both the wheel and the combined pedals as force-feedback actuators.
+        // The wheel has one motor, so a two-axis effect is projected onto it.
+        if (input->cAxes < 1 || input->cAxes > 2 || !input->rgdwAxes || !input->rglDirection)
+            return DIERR_INVALIDPARAM;
         if (input->lpEnvelope && input->lpEnvelope->dwSize != sizeof(DIENVELOPE)) return E_INVALIDARG;
+
+        unsigned axes[2]{};
+        for (DWORD index = 0; index < input->cAxes; ++index) axes[index] = input->rgdwAxes[index];
+        const bool object_ids = (input->dwFlags & DIEFF_OBJECTIDS) != 0;
+        const unsigned wheel = wheel_axis_index(object_ids, input->cAxes, axes);
+        const DWORD coordinates = input->dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL);
 
         Effect candidate;
         candidate.kind = *kind;
         candidate.duration = input->dwDuration;
         candidate.gain = std::min(input->dwGain, DWORD{DI_FFNOMINALMAX});
         candidate.start_delay = input->dwSize >= sizeof(DIEFFECT) ? input->dwStartDelay : 0;
-        candidate.direction = input->rglDirection[0] < 0 ? -1 : 1;
+        candidate.direction = wheel_axis_scale(coordinates, input->cAxes, wheel, input->rglDirection);
         if (input->lpEnvelope) { candidate.envelope = *input->lpEnvelope; candidate.has_envelope = true; }
         if (!input->lpvTypeSpecificParams) return DIERR_INVALIDPARAM;
         if (*kind == Kind::constant) {
@@ -402,7 +406,10 @@ public:
                    *kind == Kind::sawtooth_up || *kind == Kind::sawtooth_down) {
             if (input->cbTypeSpecificParams < sizeof(DIPERIODIC)) return DIERR_INVALIDPARAM;
             candidate.periodic = *static_cast<const DIPERIODIC*>(input->lpvTypeSpecificParams);
-            if (!candidate.periodic.dwPeriod) return DIERR_INVALIDPARAM;
+            // Windows.Gaming.Input downloads a periodic effect with period 0
+            // before SetParameters fills in the real period. Rejecting that
+            // download makes LoadEffect fail even though the later update is valid.
+            // A zero period stays silent until the game updates the effect.
             candidate.periodic.dwMagnitude = std::min(candidate.periodic.dwMagnitude,
                 DWORD{DI_FFNOMINALMAX});
             candidate.periodic.lOffset = std::clamp(candidate.periodic.lOffset,
@@ -411,7 +418,10 @@ public:
         } else if (*kind == Kind::spring || *kind == Kind::damper ||
                    *kind == Kind::inertia || *kind == Kind::friction) {
             if (input->cbTypeSpecificParams < sizeof(DICONDITION)) return DIERR_INVALIDPARAM;
-            candidate.condition = static_cast<const DICONDITION*>(input->lpvTypeSpecificParams)[0];
+            const auto* conditions = static_cast<const DICONDITION*>(input->lpvTypeSpecificParams);
+            const unsigned condition_index =
+                input->cAxes > 1 && input->cbTypeSpecificParams >= input->cAxes * sizeof(DICONDITION) ? wheel : 0;
+            candidate.condition = conditions[condition_index];
             candidate.condition.lOffset = std::clamp(candidate.condition.lOffset,
                 -LONG{DI_FFNOMINALMAX}, LONG{DI_FFNOMINALMAX});
             candidate.condition.lPositiveCoefficient = std::clamp(candidate.condition.lPositiveCoefficient,
@@ -427,12 +437,16 @@ public:
         } else {
             if (input->cbTypeSpecificParams < sizeof(DICUSTOMFORCE)) return DIERR_INVALIDPARAM;
             const auto& custom = *static_cast<const DICUSTOMFORCE*>(input->lpvTypeSpecificParams);
-            if (custom.cChannels != 1 || !custom.dwSamplePeriod || !custom.cSamples ||
+            if (custom.cChannels != input->cAxes || !custom.dwSamplePeriod || !custom.cSamples ||
                 custom.cSamples > 65536 || !custom.rglForceData) return DIERR_INVALIDPARAM;
             candidate.custom_sample_period = custom.dwSamplePeriod;
-            candidate.custom_samples.assign(custom.rglForceData, custom.rglForceData + custom.cSamples);
-            for (auto& sample : candidate.custom_samples)
-                sample = std::clamp(sample, -LONG{DI_FFNOMINALMAX}, LONG{DI_FFNOMINALMAX});
+            candidate.custom_samples.resize(custom.cSamples);
+            const unsigned channel = custom.cChannels == 1 ? 0 : wheel;
+            for (DWORD sample = 0; sample < custom.cSamples; ++sample) {
+                candidate.custom_samples[sample] = std::clamp(
+                    custom.rglForceData[sample * custom.cChannels + channel],
+                    -LONG{DI_FFNOMINALMAX}, LONG{DI_FFNOMINALMAX});
+            }
         }
         if (flags & DIEP_NODOWNLOAD) return S_OK;
 
@@ -490,6 +504,22 @@ public:
 
 private:
     bool valid_device(DWORD id) const { return hardware_ && id == active_external_id_; }
+    void refresh_assist_settings() {
+        const auto settings = read_user_settings();
+        const bool enabled = assist_game_matches(current_process_path(), settings.assist_games);
+        std::lock_guard lock(mutex_);
+        // The G25 starts at 200 degrees. Apply the saved range once when this
+        // game session begins, then again only if Maximum rotation changes.
+        // Strength and weight writes must not resend SET_RANGE.
+        if (hardware_ && hardware_->g29_path.empty() &&
+            (watched_rotation_ == 0 || settings.rotation != watched_rotation_))
+            pending_range_ = settings.rotation;
+        watched_rotation_ = settings.rotation;
+        assist_enabled_ = enabled;
+        assist_strength_ = settings.assist_strength;
+        assist_weight_ = settings.assist_weight;
+        wake_.notify_one();
+    }
     bool activate_locked() {
         if (!hardware_ || hardware_failed_) return false;
         if (hardware_->output || hardware_->g29) return true;
@@ -568,10 +598,14 @@ private:
             else if (effect.kind == Kind::triangle) waveform = Waveform::triangle;
             else if (effect.kind == Kind::sawtooth_up) waveform = Waveform::sawtooth_up;
             else if (effect.kind == Kind::sawtooth_down) waveform = Waveform::sawtooth_down;
-            const double wave = periodic_wave(waveform, in_cycle_us, effect.periodic.dwPeriod,
-                                              effect.periodic.dwPhase);
             const auto magnitude = apply_envelope(effect.periodic.dwMagnitude, effect, in_cycle_us);
-            level = effect.periodic.lOffset + static_cast<std::int64_t>(std::llround(wave * static_cast<double>(magnitude)));
+            if (!effect.periodic.dwPeriod) {
+                level = effect.periodic.lOffset;
+            } else {
+                const double wave = periodic_wave(waveform, in_cycle_us, effect.periodic.dwPeriod,
+                                                  effect.periodic.dwPhase);
+                level = effect.periodic.lOffset + static_cast<std::int64_t>(std::llround(wave * static_cast<double>(magnitude)));
+            }
             break;
         }
         case Kind::custom: {
@@ -582,7 +616,9 @@ private:
         }
         default: break;
         }
-        return std::clamp<std::int64_t>(level * effect.direction, -DI_FFNOMINALMAX, DI_FFNOMINALMAX);
+        const auto scaled = static_cast<std::int64_t>(
+            std::llround(static_cast<double>(level) * effect.direction));
+        return std::clamp<std::int64_t>(scaled, -DI_FFNOMINALMAX, DI_FFNOMINALMAX);
     }
     void build_commands(Clock::time_point now, std::array<std::optional<Command>, 4>& desired) {
         if (!actuators_ || paused_ || stopped_) return;
@@ -639,7 +675,14 @@ private:
             }
         }
         if (synthesized_active) {
-            const auto direct = std::clamp<std::int64_t>(constant_total, -DI_FFNOMINALMAX, DI_FFNOMINALMAX);
+            // Leave enough centering authority that a released wheel returns to
+            // the middle instead of being held off-center by the game.
+            // A weak centering spring cannot finish the return if the game is
+            // still allowed to hold the wheel off-center with the full cap.
+            const auto limit = assist_enabled_
+                ? std::max<std::int64_t>(400, 2800 * assist_strength_ / 100)
+                : std::int64_t{DI_FFNOMINALMAX};
+            const auto direct = std::clamp<std::int64_t>(constant_total, -limit, limit);
             desired[0] = constant_force(clamp_cast<std::int16_t>(direct * 32767 / DI_FFNOMINALMAX));
         }
         const auto condition_command = [&](const Effect& effect) {
@@ -667,7 +710,36 @@ private:
                           coefficient(c.lNegativeCoefficient), coefficient(c.lPositiveCoefficient),
                           saturation(c.dwNegativeSaturation, c.dwPositiveSaturation));
         };
-        if (best_spring) desired[1] = condition_command(*best_spring);
+        if (assist_enabled_) {
+            Effect center;
+            center.kind = Kind::spring;
+            center.gain = DI_FFNOMINALMAX;
+            center.condition.lPositiveCoefficient = 22000;
+            center.condition.lNegativeCoefficient = 22000;
+            center.condition.dwPositiveSaturation = 42000;
+            center.condition.dwNegativeSaturation = 42000;
+            if (best_spring) center.condition = best_spring->condition;
+            // Centering always pulls to the physical middle. A game spring offset
+            // would otherwise hold the wheel at a steering angle. Strength scales
+            // the pull near the middle. Steering weight caps the force once the
+            // wheel is turned further, so a large steering angle stays lighter.
+            center.gain = DI_FFNOMINALMAX;
+            center.condition.lOffset = 0;
+            center.condition.lDeadBand = 0;
+            center.condition.lPositiveCoefficient = scale_assist(std::max<LONG>(
+                std::abs(center.condition.lPositiveCoefficient), 22000), assist_strength_);
+            center.condition.lNegativeCoefficient = scale_assist(std::max<LONG>(
+                std::abs(center.condition.lNegativeCoefficient), 22000), assist_strength_);
+            // Saturation is a DirectInput value up to 10000. The previous floor
+            // sat above that range, so even 20% still reached nearly full clip.
+            const DWORD weight_saturation = static_cast<DWORD>(
+                std::max(1, DI_FFNOMINALMAX * assist_weight_ / 100));
+            center.condition.dwPositiveSaturation = weight_saturation;
+            center.condition.dwNegativeSaturation = weight_saturation;
+            desired[1] = condition_command(center);
+        } else if (best_spring) {
+            desired[1] = condition_command(*best_spring);
+        }
         if (best_damper) desired[2] = condition_command(*best_damper);
         if (best_friction) desired[3] = condition_command(*best_friction);
     }
@@ -744,6 +816,10 @@ private:
     DWORD active_external_id_{std::numeric_limits<DWORD>::max()};
     DWORD next_handle_{};
     DWORD device_gain_{DI_FFNOMINALMAX};
+    bool assist_enabled_{};
+    int assist_strength_{100};
+    int assist_weight_{40};
+    int watched_rotation_{};
     bool quitting_{true};
     bool stopped_{true};
     bool paused_{};
