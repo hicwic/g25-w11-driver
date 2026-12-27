@@ -79,7 +79,9 @@ Custom. `CreateEffect`/`Start` produced the expected HID reports for all 12
 effects, followed by slot stop and global cleanup.
 
 `DownloadEffect`, `StartEffect`, `StopEffect`, `DestroyEffect`, `SetGain`,
-pause/reset/actuator state and status are explicit. DirectInput durations,
+pause/reset/actuator state and status are explicit. One-axis effects keep the
+classic DirectInput sign. Two-axis effects, as sent by Windows.Gaming.Input,
+are projected onto the wheel axis. DirectInput durations,
 repetitions, delays, directions, gains and envelopes are converted by a worker.
 Active constants are summed and clamped. Ramp, periodic effects and Custom are
 synthesized every 4 ms and mixed into the constant-force slot. Spring uses its
